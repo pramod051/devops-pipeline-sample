@@ -1,0 +1,48 @@
+
+pipeline {
+  agent any
+  environment {
+    DOCKERHUB_CREDENTIALS = credentials('dockerhub-credentials')
+    AWS_CREDS = credentials('aws-credentials')
+    DOCKER_IMAGE = "DOCKERHUB_USERNAME/flask-hello"
+    K8S_NAMESPACE = "devops-demo"
+  }
+  stages {
+    stage('Checkout') {
+      steps { checkout scm }
+    }
+    stage('Unit Test') {
+      steps { sh 'python -m py_compile app/app.py' }
+    }
+    stage('Docker Build') {
+      steps { sh 'docker build -t $DOCKER_IMAGE:${BUILD_NUMBER} -t $DOCKER_IMAGE:latest ./app' }
+    }
+    stage('Docker Push') {
+      steps {
+        sh '''
+          echo $DOCKERHUB_CREDENTIALS_PSW | docker login -u $DOCKERHUB_CREDENTIALS_USR --password-stdin
+          docker push $DOCKER_IMAGE:${BUILD_NUMBER}
+          docker push $DOCKER_IMAGE:latest
+        '''
+      }
+    }
+    stage('Kube Deploy') {
+      steps {
+        withEnv(["AWS_ACCESS_KEY_ID=${AWS_CREDS_USR}", "AWS_SECRET_ACCESS_KEY=${AWS_CREDS_PSW}"]) {
+          sh '''
+            if [ -z "$EKS_CLUSTER_NAME" ]; then
+              echo "Set EKS_CLUSTER_NAME environment variable in Jenkins (e.g., from terraform output)"
+              exit 1
+            fi
+            aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region ${AWS_DEFAULT_REGION:-us-east-1}
+            sed "s|DOCKERHUB_USERNAME/flask-hello:latest|$DOCKER_IMAGE:${BUILD_NUMBER}|g" k8s/deployment.yaml | kubectl apply -f -
+            kubectl apply -f k8s/namespace.yaml
+            kubectl apply -f k8s/service.yaml
+            kubectl -n $K8S_NAMESPACE rollout status deploy/flask-hello --timeout=120s
+          '''
+        }
+      }
+    }
+  }
+  post { always { sh 'docker logout || true' } }
+}
